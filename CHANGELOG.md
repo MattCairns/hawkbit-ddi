@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.2.1]
+
+### Added
+
+- `DdiClient::add_attributes`, to add target attributes after the client is built. They go out on
+  the next poll.
+
 ## [0.2.0]
 
 ### Added
