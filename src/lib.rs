@@ -27,7 +27,10 @@
 #![deny(missing_docs)]
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::Duration,
 };
 
@@ -40,7 +43,7 @@ pub struct DdiClient {
     base_url: String,
     tenant: String,
     token: Token,
-    attributes: BTreeMap<String, String>,
+    attributes: Mutex<BTreeMap<String, String>>,
     attributes_sent: AtomicBool,
 }
 
@@ -303,7 +306,7 @@ impl DdiClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             tenant: tenant.to_string(),
             token,
-            attributes: BTreeMap::new(),
+            attributes: Mutex::new(BTreeMap::new()),
             attributes_sent: AtomicBool::new(false),
         }
     }
@@ -319,7 +322,7 @@ impl DdiClient {
     /// Target attributes to report, on the first successful poll and whenever hawkBit asks again.
     #[must_use]
     pub fn with_attributes(mut self, attributes: BTreeMap<String, String>) -> Self {
-        self.attributes = attributes;
+        self.attributes = Mutex::new(attributes);
         self
     }
 
@@ -444,20 +447,35 @@ impl DdiClient {
     /// Sends the target attributes unless they already went out, or again if hawkBit `asked` for
     /// them. A failure is only logged, leaving them unsent for the next call.
     pub fn report_attributes(&self, controller_id: &str, asked: bool) {
-        if self.attributes.is_empty() || (self.attributes_sent.load(Ordering::Relaxed) && !asked) {
+        let attributes = self.attributes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if attributes.is_empty() || (self.attributes_sent.load(Ordering::Relaxed) && !asked) {
             return;
         }
-        match self.put_attributes(&self.controller_url(controller_id, "/configData")) {
+        match self.put_attributes(&self.controller_url(controller_id, "/configData"), &attributes) {
             Ok(()) => self.attributes_sent.store(true, Ordering::Relaxed),
             Err(e) => tracing::warn!(error = %e, "reporting attributes to hawkBit"),
         }
     }
 
-    fn put_attributes(&self, url: &str) -> Result<(), ureq::Error> {
+    /// Adds or replaces target attributes after the client is built. They go out on the next
+    /// poll or [`DdiClient::report_attributes`] call.
+    pub fn add_attributes(&self, attributes: impl IntoIterator<Item = (String, String)>) {
+        self.attributes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(attributes);
+        self.attributes_sent.store(false, Ordering::Relaxed);
+    }
+
+    fn put_attributes(
+        &self,
+        url: &str,
+        attributes: &BTreeMap<String, String>,
+    ) -> Result<(), ureq::Error> {
         self.agent
             .put(url)
             .header("Authorization", self.auth_header())
-            .send_json(json!({ "mode": "merge", "data": self.attributes }))?;
+            .send_json(json!({ "mode": "merge", "data": attributes }))?;
         Ok(())
     }
 
@@ -615,6 +633,34 @@ mod tests {
             .create();
         api.poll("u-verdin").unwrap();
         put.assert();
+    }
+
+    #[test]
+    fn added_attributes_go_out_on_the_next_poll() {
+        let mut server = Server::new();
+        let _poll = server
+            .mock("GET", "/t/controller/v1/u-verdin")
+            .with_body(r#"{"_links":{}}"#)
+            .create();
+        let first = server
+            .mock("PUT", "/t/controller/v1/u-verdin/configData")
+            .match_body(Matcher::Json(serde_json::json!({
+                "mode": "merge", "data": {"a": "1"}
+            })))
+            .create();
+        let api = DdiClient::new(&server.url(), "t", Token::TargetToken("tok".into()))
+            .with_attributes(BTreeMap::from([("a".into(), "1".into())]));
+        api.poll("u-verdin").unwrap();
+        first.assert();
+        let added = server
+            .mock("PUT", "/t/controller/v1/u-verdin/configData")
+            .match_body(Matcher::Json(serde_json::json!({
+                "mode": "merge", "data": {"a": "1", "b": "2"}
+            })))
+            .create();
+        api.add_attributes([("b".into(), "2".into())]);
+        api.poll("u-verdin").unwrap();
+        added.assert();
     }
 
     #[test]
